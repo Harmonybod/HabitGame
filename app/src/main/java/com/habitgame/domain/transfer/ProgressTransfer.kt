@@ -99,6 +99,12 @@ class ProgressTransfer @Inject constructor(
             dao.xpLog().isNotEmpty() || dao.savings().isNotEmpty() || dao.journal().isNotEmpty() || dao.notes().isNotEmpty()
     }
 
+    /** How much progress this phone holds, to compare with the account's copy before either replaces the other. */
+    suspend fun summary(): com.habitgame.domain.sync.ProgressSummary = com.habitgame.domain.sync.ProgressSummary.of(
+        db.userDao().getUser() ?: UserEntity(),
+        dao.xpLog().map { it.date } + dao.habitCompletions().map { it.date } + dao.streakDays().map { it.date }
+    )
+
     /** Replaces this phone's progress with [payload]. */
     suspend fun load(payload: TransferPayload) {
         val oldTasks = dao.tasks()

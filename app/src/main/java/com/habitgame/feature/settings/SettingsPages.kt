@@ -251,6 +251,12 @@ fun DevicesScreen(onBack: () -> Unit) {
                                     color = if (device.isThisPhone) SuccessGreen.readable() else MaterialTheme.colorScheme.onSurfaceVariant,
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                                // Opening the app isn't the same as saving progress: this is when it last reached the account
+                                Text(
+                                    if (device.savedAt > 0) "☁️ Progress saved " + lastSeen(device.savedAt) else "☁️ No progress saves recorded yet",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
                             }
                             if (!device.isThisPhone) {
                                 IconButton(onClick = { removing = device }) {

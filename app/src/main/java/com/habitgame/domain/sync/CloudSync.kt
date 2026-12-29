@@ -20,6 +20,7 @@ import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.SetOptions
 import com.habitgame.core.database.AppDatabase
 import com.habitgame.domain.transfer.ProgressTransfer
@@ -27,6 +28,7 @@ import com.habitgame.domain.transfer.TransferPayload
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,8 +45,14 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** A phone signed in to the account, and when the app was last open on it. */
-data class SyncDevice(val id: String, val name: String, val lastSeen: Long, val appVersion: String, val isThisPhone: Boolean)
+/** A phone signed in to the account, when the app was last open on it, and when it last saved progress to the account. */
+data class SyncDevice(
+    val id: String, val name: String, val lastSeen: Long, val appVersion: String, val isThisPhone: Boolean,
+    val savedAt: Long = 0L   // 0: no save recorded (phones on older versions don't record it)
+)
+
+/** This phone and the account hold different progress and one has clearly less: the user picks which to keep. */
+data class SyncConflict(val phone: ProgressSummary, val account: ProgressSummary, val accountSavedAt: Long, val accountDevice: String)
 
 /** A copy of this phone's progress saved just before the account's progress replaced it. */
 data class SyncBackup(val file: java.io.File, val savedAt: Long)
@@ -56,9 +64,16 @@ data class SyncState(
     val syncing: Boolean = false,
     val lastSynced: Long? = null,
     val error: String? = null,
-    val devices: List<SyncDevice> = emptyList()   // most recently used first
+    val devices: List<SyncDevice> = emptyList(),  // most recently used first
+    val confirmedAt: Long? = null,                // when the account last confirmed a save from this phone
+    val unsavedSince: Long? = null,               // changes here have waited for the account since then
+    val conflict: SyncConflict? = null
 ) {
     val signedIn: Boolean get() = email != null || name != null
+
+    /** Changes here have waited for the account long enough to warn about (normally they're saved within seconds). */
+    fun backupOverdue(now: Long = System.currentTimeMillis()): Boolean =
+        signedIn && conflict == null && unsavedSince != null && now - unsavedSince > 12 * 60 * 60_000L
 }
 
 /**
@@ -66,10 +81,13 @@ data class SyncState(
  * Firebase's free plan. The whole progress snapshot (the same one a transfer code carries)
  * is saved to the account a few seconds after anything changes, and other phones load it
  * as soon as it arrives. If two phones change things at the same moment, the later one wins.
- * A phone that signs in always takes the account's progress (only an empty account is filled from
- * the phone), and before the account's progress replaces what's on a phone, that phone's own
- * progress is backed up so it can be restored from Settings → Manual sync.
- * Each phone also notes its name and when the app was last open on it, for Settings → Devices.
+ * A phone that signs in takes the account's progress (only an empty account is filled from the phone),
+ * and before the account's progress replaces what's on a phone, that phone's own progress is backed
+ * up so it can be restored from Settings → Manual sync. One copy never silently replaces another with
+ * clearly more progress (more active days or a higher level): the user is asked which to keep
+ * (see [SyncRules]). A save counts once the server confirms it; until then the changes wait and are
+ * sent again. Each phone also notes its name, when the app was last open on it and when it last saved
+ * progress, for Settings → Devices.
  */
 @Singleton
 class CloudSync @Inject constructor(
@@ -94,6 +112,16 @@ class CloudSync @Inject constructor(
         get() = prefs.getLong(KEY_LOCAL_CHANGED, 0L)
         set(value) { prefs.edit().putLong(KEY_LOCAL_CHANGED, value).apply() }
 
+    /** When the account last confirmed a save from this phone. */
+    private var confirmedAt: Long
+        get() = prefs.getLong(KEY_CONFIRMED, 0L)
+        set(value) { prefs.edit().putLong(KEY_CONFIRMED, value).apply() }
+
+    /** When the oldest change not yet confirmed by the account was made (real time, for the "not backed up" warning). */
+    private var unsavedSince: Long
+        get() = prefs.getLong(KEY_UNSAVED_SINCE, 0L)
+        set(value) { prefs.edit().putLong(KEY_UNSAVED_SINCE, value).apply() }
+
     /** The account this phone has finished its first sync with. */
     private var syncedUid: String?
         get() = prefs.getString(KEY_SYNCED_UID, null)
@@ -105,6 +133,10 @@ class CloudSync @Inject constructor(
     private var listener: ListenerRegistration? = null
     @Volatile private var applyingRemote = false
     @Volatile private var ready = false   // first cloud check done; local changes may upload
+    /** The account's copy (code, contents, saved at) waiting while the user chooses between it and this phone's. */
+    @Volatile private var pending: Triple<String, TransferPayload, Long>? = null
+    @Volatile private var comparedThisSession = false   // the account's copy has been unpacked and compared since sign-in / start
+    private var retryJob: Job? = null
 
     val configured: Boolean get() = FirebaseApp.getApps(context).isNotEmpty()
     private val auth: FirebaseAuth get() = FirebaseAuth.getInstance()
@@ -114,7 +146,8 @@ class CloudSync @Inject constructor(
     fun start(appScope: CoroutineScope) {
         scope = appScope
         if (!configured) return
-        _state.update { it.copy(configured = true, lastSynced = lastSyncedAt.takeIf { t -> t > 0 }) }
+        _state.update { it.copy(configured = true) }
+        publish()
         auth.addAuthStateListener { onAccountChanged(it.currentUser) }
         db.invalidationTracker.addObserver(object : InvalidationTracker.Observer(SYNCED_TABLES) {
             override fun onInvalidated(tables: Set<String>) = onLocalChange()
@@ -159,6 +192,8 @@ class CloudSync @Inject constructor(
         listener?.remove(); listener = null
         auth.signOut()
         syncedUid = null
+        pending = null
+        _state.update { it.copy(conflict = null) }
         runCatching { CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest()) }
     }
 
@@ -179,10 +214,12 @@ class CloudSync @Inject constructor(
     /** Saves this phone's progress as a transfer code, keeping the newest [MAX_BACKUPS]. */
     private suspend fun backUpThisPhone() {
         if (!transfer.hasProgress()) return
-        runCatching {
-            java.io.File(backupDir, "backup_${System.currentTimeMillis()}.txt").writeText(transfer.createCode(appVersion()))
-            backups().drop(MAX_BACKUPS).forEach { it.file.delete() }
-        }
+        runCatching { saveBackup(transfer.createCode(appVersion())) }
+    }
+
+    private fun saveBackup(code: String) = runCatching {
+        java.io.File(backupDir, "backup_${System.currentTimeMillis()}.txt").writeText(code)
+        backups().drop(MAX_BACKUPS).forEach { it.file.delete() }
     }
 
     // ─── Devices ────────────────────────────────────────────────────────────────
@@ -216,7 +253,8 @@ class CloudSync @Inject constructor(
                 name = info["name"]?.toString().orEmpty().ifBlank { "Android phone" },
                 lastSeen = (info["lastSeen"] as? Number)?.toLong() ?: 0L,
                 appVersion = info["app"]?.toString().orEmpty(),
-                isThisPhone = id == deviceId
+                isThisPhone = id == deviceId,
+                savedAt = (info["savedAt"] as? Number)?.toLong() ?: 0L
             )
         }.sortedByDescending { it.lastSeen }
     }
@@ -236,11 +274,15 @@ class CloudSync @Inject constructor(
     private fun onAccountChanged(user: FirebaseUser?) {
         listener?.remove(); listener = null
         ready = false
-        _state.update { it.copy(name = user?.displayName, email = user?.email, error = null, devices = emptyList()) }
+        pending = null
+        comparedThisSession = false
+        _state.update { it.copy(name = user?.displayName, email = user?.email, error = null, devices = emptyList(), conflict = null) }
         if (user == null) return
         if (syncedUid != user.uid) { lastSyncedAt = 0L }
-        // Live updates from other phones while the app is open
-        listener = doc(user.uid).addSnapshotListener { snapshot, error ->
+        // Live updates from other phones while the app is open. Metadata changes are included so the
+        // server's answer arrives even when it matches the copy cached here: without it a phone used on
+        // its own could wait for that answer for good and never upload.
+        listener = doc(user.uid).addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
             if (error != null) {
                 _state.update { it.copy(error = "Can't reach the cloud right now. Changes will sync later.") }
                 ready = true
@@ -255,7 +297,7 @@ class CloudSync @Inject constructor(
     }
 
     private suspend fun onRemote(uid: String, snapshot: DocumentSnapshot) = lock.withLock {
-        if (snapshot.metadata.hasPendingWrites()) return@withLock   // our own save, echoed back
+        if (snapshot.metadata.hasPendingWrites()) return@withLock   // our own save, not on the server yet
         // Only trust what the server says. A copy from this phone's cache can look empty just
         // because this phone has never downloaded it, and must never be taken to mean "no progress online".
         if (snapshot.metadata.isFromCache) return@withLock
@@ -272,38 +314,103 @@ class CloudSync @Inject constructor(
             return@withLock
         }
         val savedAt = snapshot.getLong("updatedAt") ?: 0L
+        val writer = snapshot.getString("device")
+        val fromThisPhone = writer == deviceId
+        // The server holds this phone's latest save: it's safely in the account
+        if (fromThisPhone && savedAt == lastSyncedAt) {
+            confirmedAt = savedAt
+            if (localChangedAt == 0L) unsavedSince = 0L
+        }
+        // Nothing new either way: no need to unpack the copy (but it's compared once per session, in case
+        // the account missed saves from here)
+        if (!firstSyncForAccount && savedAt == lastSyncedAt && localChangedAt == 0L && comparedThisSession) {
+            ready = true
+            publish()
+            return@withLock
+        }
         val code = snapshot.getString("code") ?: return@withLock
         val cloud = runCatching { transfer.read(code) }.getOrElse {
             _state.update { s -> s.copy(error = it.message) }
             ready = true
             return@withLock
         }
-
-        if (firstSyncForAccount) {
-            // Signing in: the account's progress always wins. Whatever this phone had is backed up first.
-            backUpThisPhone()
-            applyRemote(cloud, savedAt)
-            syncedUid = uid
-            ready = true
-            // Once the account's progress has settled in, so the bonus is saved on top of it
-            // (paid only if this account hasn't had it before)
-            scope.launch {
-                delay(3_000)
-                rewardManager.signedIn()
-            }
-            return@withLock
+        val phone = transfer.summary()
+        val account = ProgressSummary.of(cloud)
+        val action = SyncRules.decide(firstSyncForAccount, fromThisPhone, savedAt, lastSyncedAt, localChangedAt, phone, account)
+        comparedThisSession = true
+        if (action != SyncAction.ASK && pending != null) {
+            pending = null
+            _state.update { it.copy(conflict = null) }
         }
-
-        when {
-            savedAt <= lastSyncedAt -> Unit                                      // already have it
-            localChangedAt > savedAt && ready -> scope.launch { upload() }      // ours is newer
-            else -> {                                                           // another phone's newer copy
-                // A backup now and then, in case a change from another phone wasn't wanted
-                if ((backups().firstOrNull()?.savedAt ?: 0L) < System.currentTimeMillis() - BACKUP_EVERY) backUpThisPhone()
+        when (action) {
+            SyncAction.NOTHING -> Unit
+            SyncAction.UPLOAD -> scope.launch { upload(force = true) }
+            SyncAction.APPLY -> {
+                // Backed up first: always when signing in or when there are unsaved changes here, otherwise now and then
+                if (firstSyncForAccount || localChangedAt > 0L ||
+                    (backups().firstOrNull()?.savedAt ?: 0L) < System.currentTimeMillis() - BACKUP_EVERY
+                ) backUpThisPhone()
                 applyRemote(cloud, savedAt)
+                if (firstSyncForAccount) {
+                    syncedUid = uid
+                    // Once the account's progress has settled in, so the bonus is saved on top of it
+                    // (paid only if this account hasn't had it before)
+                    scope.launch {
+                        delay(3_000)
+                        rewardManager.signedIn()
+                    }
+                }
+            }
+            SyncAction.ASK -> {
+                pending = Triple(code, cloud, savedAt)
+                val by = readDevices(snapshot).firstOrNull { it.id == writer }?.name ?: "another phone"
+                _state.update { it.copy(conflict = SyncConflict(phone, account, savedAt, by)) }
             }
         }
         ready = true
+        publish()
+    }
+
+    /** Settles a [SyncConflict] with this phone's progress: it goes to the account, and the account's copy is kept as a backup here. */
+    fun keepThisPhone() {
+        val (code, _, _) = pending ?: return
+        val uid = auth.currentUser?.uid ?: return
+        scope.launch {
+            val first = lock.withLock {
+                saveBackup(code)
+                pending = null
+                val signingIn = syncedUid != uid
+                syncedUid = uid
+                // Chosen over the account's copy: the newest change, so an answer arriving before the upload doesn't ask again
+                localChangedAt = System.currentTimeMillis()
+                ready = true
+                _state.update { it.copy(conflict = null) }
+                signingIn
+            }
+            upload(force = true)
+            if (first) rewardManager.signedIn()
+        }
+    }
+
+    /** Settles a [SyncConflict] with the account's progress: this phone's is backed up, then replaced. */
+    fun useAccount() {
+        val (_, cloud, savedAt) = pending ?: return
+        val uid = auth.currentUser?.uid ?: return
+        scope.launch {
+            lock.withLock {
+                backUpThisPhone()
+                applyRemote(cloud, savedAt)
+                val first = syncedUid != uid
+                syncedUid = uid
+                pending = null
+                ready = true
+                _state.update { it.copy(conflict = null) }
+                if (first) scope.launch {
+                    delay(3_000)
+                    rewardManager.signedIn()
+                }
+            }
+        }
     }
 
     private suspend fun applyRemote(cloud: TransferPayload, savedAt: Long) {
@@ -312,7 +419,9 @@ class CloudSync @Inject constructor(
             transfer.load(cloud)
             lastSyncedAt = savedAt
             localChangedAt = 0L
-            _state.update { it.copy(lastSynced = savedAt, error = null) }
+            unsavedSince = 0L
+            _state.update { it.copy(error = null) }
+            publish()
         } catch (e: Exception) {
             _state.update { it.copy(error = "Couldn't load your cloud progress: ${e.message}") }
         } finally {
@@ -322,31 +431,74 @@ class CloudSync @Inject constructor(
     }
 
     private fun onLocalChange() {
-        if (applyingRemote || !ready || auth.currentUser == null) return
-        localChangedAt = System.currentTimeMillis()
+        if (applyingRemote || auth.currentUser == null) return
+        val now = System.currentTimeMillis()
+        // Before the account has answered, a change here (often the app tidying up as it opens) is kept,
+        // but marked as just after the copy this phone last matched: it mustn't count as newer than
+        // another phone's save that may be waiting.
+        localChangedAt = if (ready) now else maxOf(localChangedAt, lastSyncedAt + 1)
+        if (unsavedSince == 0L) unsavedSince = now
+        publish()
         changes.tryEmit(Unit)
     }
 
     private suspend fun upload(force: Boolean = false) {
         val user = auth.currentUser ?: return
+        if (pending != null) return   // waiting for the user to choose which progress to keep
         if (!force && (!ready || localChangedAt == 0L)) return
         _state.update { it.copy(syncing = true, error = null) }
         val now = System.currentTimeMillis()
+        val syncedBefore = lastSyncedAt
+        val changedBefore = localChangedAt
         val result = runCatching {
-            val data = mapOf("code" to transfer.createCode(appVersion()), "updatedAt" to now, "device" to deviceId)
+            val info = mapOf("name" to deviceName(), "lastSeen" to now, "app" to appVersionName(), "savedAt" to now)
+            val data = mapOf(
+                "code" to transfer.createCode(appVersion()), "updatedAt" to now, "device" to deviceId,
+                "devices" to mapOf(deviceId to info)
+            )
             // Saved straight away on the phone; Firebase sends it when there's internet.
             // Merged, so the list of phones in the same document stays.
             val write = doc(user.uid).set(data, SetOptions.merge())
+            // Noted before the server answers, so the echo of this save isn't taken for another phone's
             lastSyncedAt = now
             localChangedAt = 0L
             withTimeoutOrNull(15_000) { write.await() }
         }
-        _state.update {
-            when {
-                result.isFailure -> it.copy(syncing = false, error = "Couldn't save to the cloud: ${result.exceptionOrNull()?.message}")
-                result.getOrNull() == null -> it.copy(syncing = false, lastSynced = now, error = "Saved on this phone; it'll reach the cloud when you're online.")
-                else -> it.copy(syncing = false, lastSynced = now, error = null)
+        when {
+            result.isFailure -> {
+                // Not saved: the changes keep waiting (never claiming to be newer than they are) and go again soon
+                lastSyncedAt = syncedBefore
+                localChangedAt = if (changedBefore > 0L) changedBefore else syncedBefore + 1
+                _state.update { it.copy(syncing = false, error = "Couldn't save to your account: ${result.exceptionOrNull()?.message}. Trying again in a moment.") }
+                retrySoon()
             }
+            result.getOrNull() == null ->
+                _state.update { it.copy(syncing = false, error = "Saved on this phone; it'll reach your account when you're online.") }
+            else -> {
+                confirmedAt = now
+                if (localChangedAt == 0L) unsavedSince = 0L
+                _state.update { it.copy(syncing = false, error = null) }
+            }
+        }
+        publish()
+    }
+
+    private fun retrySoon() {
+        if (retryJob?.isActive == true) return
+        retryJob = scope.launch {
+            delay(RETRY_AFTER)
+            upload()
+        }
+    }
+
+    /** Puts the save times in [state]. */
+    private fun publish() {
+        _state.update {
+            it.copy(
+                lastSynced = lastSyncedAt.takeIf { t -> t > 0 },
+                confirmedAt = confirmedAt.takeIf { t -> t > 0 },
+                unsavedSince = unsavedSince.takeIf { t -> t > 0 }
+            )
         }
     }
 
@@ -359,8 +511,11 @@ class CloudSync @Inject constructor(
         private const val KEY_LAST_SYNCED = "last_synced_at"
         private const val KEY_LOCAL_CHANGED = "local_changed_at"
         private const val KEY_SYNCED_UID = "synced_uid"
-        private const val MAX_BACKUPS = 5
+        private const val KEY_CONFIRMED = "confirmed_at"
+        private const val KEY_UNSAVED_SINCE = "unsaved_since"
+        private const val MAX_BACKUPS = 10
         private const val BACKUP_EVERY = 12 * 60 * 60_000L
+        private const val RETRY_AFTER = 2 * 60_000L
 
         /** Everything a transfer code carries. */
         private val SYNCED_TABLES = arrayOf(

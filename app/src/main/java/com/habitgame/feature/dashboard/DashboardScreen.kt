@@ -66,6 +66,7 @@ fun DashboardScreen(
     val focus by viewModel.focus.collectAsState()
     val updater = rememberAppUpdater()
     val update by updater.state.collectAsState()
+    val syncState by rememberCloudSync().state.collectAsState()
     var editing by remember { mutableStateOf<TaskEntity?>(null) }
     var skipping by remember { mutableStateOf<DayItem?>(null) }
     var undoing by remember { mutableStateOf<DayItem?>(null) }
@@ -246,6 +247,7 @@ fun DashboardScreen(
             else -> true
         }
         if (showUpdate) item(key = "update") { UpdateBanner() }
+        if (syncState.backupOverdue()) item(key = "sync_warning") { SyncWarningBanner() }
 
         // A focus session running in the background, or one that just finished
         focus.run?.let { run ->

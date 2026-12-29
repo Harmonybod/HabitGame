@@ -126,6 +126,9 @@ fun SyncSection(showSignOut: Boolean = true) {
                 Text(
                     when {
                         state.syncing -> "☁️ Syncing…"
+                        state.conflict != null -> "⚠️ Waiting for you to choose which progress to keep"
+                        state.backupOverdue() -> "⚠️ Not backed up ${unsavedFor(state.unsavedSince!!)}: your latest progress is only on this phone"
+                        state.confirmedAt != null -> "☁️ Backed up · last saved to your account ${relativeTime(state.confirmedAt!!)}"
                         state.lastSynced != null -> "☁️ In sync · last saved ${relativeTime(state.lastSynced!!)}"
                         else -> "☁️ Connecting…"
                     },
@@ -194,6 +197,96 @@ fun SignInStep(onDone: () -> Unit) {
         TextButton(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Skip for now") }
         Text("You can sign in any time in Settings.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
     }
+}
+
+/**
+ * Asks which progress to keep when this phone and the Google account disagree and one holds clearly less.
+ * Nothing changes until a choice is made, and the copy not kept is saved as a backup.
+ */
+@Composable
+fun SyncConflictHost() {
+    val sync = rememberCloudSync()
+    val state by sync.state.collectAsState()
+    val conflict = state.conflict ?: return
+    val phoneHasMore = conflict.account.isBehind(conflict.phone)
+    AlertDialog(
+        onDismissRequest = {},   // a choice has to be made
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Which progress do you want to keep?", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "This phone and your Google account have different progress. Nothing changes until you choose.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                ProgressLine("📱 This phone", conflict.phone, more = phoneHasMore)
+                ProgressLine(
+                    "☁️ Your account", conflict.account, more = !phoneHasMore,
+                    note = "Saved ${relativeTime(conflict.accountSavedAt)} by ${conflict.accountDevice}"
+                )
+                Text(
+                    "The one you don't keep is saved as a backup in Settings → Manual sync.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = if (phoneHasMore) sync::keepThisPhone else sync::useAccount) {
+                Text(if (phoneHasMore) "Keep this phone's" else "Use the account's", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = if (phoneHasMore) sync::useAccount else sync::keepThisPhone) {
+                Text(if (phoneHasMore) "Use the account's" else "Keep this phone's")
+            }
+        }
+    )
+}
+
+@Composable
+private fun ProgressLine(label: String, progress: com.habitgame.domain.sync.ProgressSummary, more: Boolean, note: String? = null) {
+    Column {
+        Text(
+            label + if (more) " · more progress" else "",
+            fontWeight = FontWeight.SemiBold,
+            color = if (more) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+        )
+        val last = progress.lastActive.takeIf { it.isNotBlank() }?.let { iso ->
+            runCatching { java.time.LocalDate.parse(iso).format(java.time.format.DateTimeFormatter.ofPattern("MMM d")) }.getOrDefault(iso)
+        }
+        Text(
+            "${progress.activeDays} active days · level ${progress.level}" + (last?.let { " · last active $it" } ?: ""),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall
+        )
+        note?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+    }
+}
+
+/** On Home when changes here haven't reached the Google account for a while (see [com.habitgame.domain.sync.SyncState.backupOverdue]). */
+@Composable
+fun SyncWarningBanner() {
+    val sync = rememberCloudSync()
+    val state by sync.state.collectAsState()
+    val since = state.unsavedSince ?: return
+    GameCard {
+        Text("⚠️ Not backed up ${unsavedFor(since)}", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
+        Text(
+            "Your latest progress is only on this phone so far. It goes to your Google account by itself as soon as it can.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall
+        )
+        state.error?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp) }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = sync::syncNow, enabled = !state.syncing, modifier = Modifier.fillMaxWidth()) {
+            Text(if (state.syncing) "Saving…" else "Save to my account now")
+        }
+    }
+}
+
+/** "for 14 h" or "since Dec 27". */
+private fun unsavedFor(since: Long): String {
+    val hours = (System.currentTimeMillis() - since) / (60 * 60_000)
+    return if (hours < 24) "for $hours h"
+    else "since " + java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(since))
 }
 
 private fun relativeTime(time: Long): String {

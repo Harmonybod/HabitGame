@@ -135,6 +135,8 @@ class MainActivity : ComponentActivity() {
                                 )
                                 // Bonus coins earned anywhere in the app are celebrated on top
                                 com.habitgame.ui.components.CelebrationHost()
+                                // This phone and the account disagree: which progress to keep
+                                com.habitgame.ui.components.SyncConflictHost()
                             }
                         }
                     }
